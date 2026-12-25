@@ -329,7 +329,11 @@ def grpo_train_step(
     )
     # 先在 CPU 过滤零优势回答，保留原始批大小作为归一化分母。
     trained_indices = torch.nonzero(advantages).flatten()
-    trained_tokens = tokenized_data["response_mask"][trained_indices].sum().item()
+    trained_mask = tokenized_data["response_mask"][trained_indices]
+    trained_tokens = trained_mask.sum().item()
+    # 在 CPU 上按过滤后的顺序定位最后一个回答 token，避免逐批同步 GPU。
+    # mask 前面还有 prompt，不能用回答 token 数直接当序列宽度。
+    lengths = trained_mask.size(1) - trained_mask.long().flip(1).argmax(dim=1)
     advantages = advantages.to(device)
     trained_indices = trained_indices.to(device)
 
@@ -338,9 +342,10 @@ def grpo_train_step(
     optimizer.zero_grad(set_to_none=True)
     for start in range(0, len(trained_indices), microbatch_size):
         mb = trained_indices[start : start + microbatch_size]
-        mask = response_mask[mb]
+        width = int(lengths[start : start + microbatch_size].max())
+        mask = response_mask[mb, :width]
         outputs = get_response_log_probs(
-            model, input_ids[mb], labels[mb], return_token_entropy=True
+            model, input_ids[mb, :width], labels[mb, :width], return_token_entropy=True
         )
         policy_log_probs = outputs["log_probs"]
         entropy_sum = (outputs.pop("token_entropy").detach().float() * mask).sum()
@@ -348,7 +353,7 @@ def grpo_train_step(
             advantages[mb],
             policy_log_probs,
             importance_reweighting_method,
-            old_log_probs[mb] if old_log_probs is not None else None,
+            old_log_probs[mb, :width] if old_log_probs is not None else None,
             cliprange,
             mask,
         )

@@ -97,6 +97,12 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--rollout_batch_size", type=int, default=256, help="每步回答总数")
     p.add_argument("--group_size", type=int, default=8)
     p.add_argument("--gradient_accumulation_steps", type=int, default=32)
+    p.add_argument(
+        "--gradient_checkpointing",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="反向传播时重算部分激活以降低峰值显存，可用 --no-gradient_checkpointing 关闭",
+    )
     p.add_argument("--max_grad_norm", type=float, default=1.0)
     p.add_argument("--advantage_eps", type=float, default=1e-6)
     p.add_argument("--variant", choices=list(VARIANTS), default="grpo")
@@ -572,6 +578,10 @@ def main() -> None:
             attn_implementation=args.attn_implementation,
         ).to(args.policy_device)
         policy.config.use_cache = False
+        if args.gradient_checkpointing:
+            policy.gradient_checkpointing_enable(
+                gradient_checkpointing_kwargs={"use_reentrant": False}
+            )
         policy.train()
         optimizer = torch.optim.AdamW(
             policy.parameters(),

@@ -54,3 +54,18 @@ uv run --no-project --with matplotlib python scripts/plot_grpo_standard.py outpu
 ```
 
 输出 8 张图，显示各次运行、均值与最小到最大范围。题目目标是四次最终验证准确率的均值至少 25%。结合真实曲线说明趋势和波动，挑选同一问题训练前后的回答。请在释放实例前取回整个输出目录和验证子集。
+
+## 4. 双 RTX 5090 单机启动脚本
+
+在仓库根目录激活已安装 GPU 依赖的虚拟环境。脚本默认使用当前环境或仓库的 `.venv`，可通过 `PYTHON` 指定解释器。模型可以用 `--model_id` 指向本地目录。按需分开执行以下命令。
+
+```bash
+scripts/launch_grpo_5090.sh smoke --check_only
+scripts/launch_grpo_5090.sh smoke
+scripts/launch_grpo_5090.sh pilot --variant dr_grpo
+SEEDS="336 337 338 339" scripts/launch_grpo_5090.sh formal --variant grpo
+```
+
+脚本沿用单机双卡实验的 NCCL 共享内存配置、可扩展显存段和 vLLM 显存比例 0.65。它禁用 P2P、IB 并限定回环接口，仅适用于单机。默认关闭 W&B，日志位于 `outputs/grpo/<阶段>/`。正式实验默认依次运行四个种子，单次可用 `SEEDS=336`。
+
+训练入口默认开启非重入式梯度检查点，可加 `--no-gradient_checkpointing` 关闭。过滤零优势回答后，每个 microbatch 只裁掉所有样本共有的右侧 padding。无信号的步骤没有训练熵观测，图中留空。短试跑可能跳过全部回答，确认 `train/nonzero_advantage_fraction` 大于零才能验证反向传播。

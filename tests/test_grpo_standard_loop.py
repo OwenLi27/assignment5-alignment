@@ -127,3 +127,45 @@ def test_invalid_config(monkeypatch, flag, value):
     monkeypatch.setattr(sys, "argv", ["grpo", flag, value])
     with pytest.raises(SystemExit, match="2"):
         loop.parse_args()
+
+
+@pytest.mark.parametrize("no_signal", [False, True])
+def test_trim_after_filtering(tiny_train_model, tokenizer, no_signal):
+    """An excluded long response must not determine the width of either microbatch."""
+    model = tiny_train_model
+    widths = []
+
+    def record_shape(module, args, kwargs):
+        widths.append(tuple(kwargs["input_ids"].shape))
+
+    responses = [
+        "a test " * 4,
+        "test",
+        "world",
+        "test",
+        "world",
+        "test",
+        "world",
+        "a test",
+    ]
+    handle = model.register_forward_pre_hook(record_shape, with_kwargs=True)
+    try:
+        loss, stats = grpo_train_step(
+            model,
+            tokenizer,
+            torch.optim.SGD(model.parameters(), lr=1e-3),
+            2,
+            1.0,
+            lambda text, truth: {"reward": float(text == truth), "format_reward": 1.0},
+            ["Hello"] * 4 + ["This is"] * 2 + ["This is a"] * 2,
+            responses,
+            ["never" if no_signal else "world"] * 8,
+            2,
+        )
+    finally:
+        handle.remove()
+    assert widths == ([] if no_signal else [(4, 2), (2, 4)])
+    assert stats["nonzero_advantage_fraction"] == (0 if no_signal else 0.75)
+    assert ("token_entropy" in stats) == (not no_signal)
+    assert torch.isfinite(loss)
+    assert all(torch.isfinite(torch.as_tensor(v)) for v in stats.values())
