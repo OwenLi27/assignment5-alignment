@@ -1,0 +1,129 @@
+"""Offline coverage of the standard loop with a real CPU policy and simulated completions."""
+
+import json
+import sys
+
+import pytest
+import torch
+
+from cs336_alignment import grpo_standard_training_loop as loop
+from cs336_alignment.grpo_utils import grpo_train_step, tokenize_prompt_and_output
+
+
+def test_response_entropy(tiny_train_model, tokenizer):
+    model = tiny_train_model
+    prompts = ["Hello"] * 2 + ["This is"] * 2
+    responses = ["world", "test", "a test", "another test"]
+    batch = tokenize_prompt_and_output(prompts, responses, tokenizer)
+    with torch.no_grad():
+        logits = model(input_ids=batch["input_ids"]).logits
+        entropy = torch.distributions.Categorical(logits=logits).entropy()
+        expected = entropy[batch["response_mask"]].mean()
+    _, stats = grpo_train_step(
+        model,
+        tokenizer,
+        torch.optim.SGD(model.parameters(), lr=1e-3),
+        2,
+        1.0,
+        lambda text, truth: {"reward": float(text == truth), "format_reward": 1.0},
+        prompts,
+        responses,
+        ["world"] * 2 + ["a test"] * 2,
+        2,
+    )
+    assert not stats["token_entropy"].requires_grad
+    torch.testing.assert_close(stats["token_entropy"], expected)
+
+
+def test_training_loop(tmp_path, monkeypatch, tokenizer, tiny_train_model):
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "grpo",
+            "--wandb_mode",
+            "disabled",
+            "--output_dir",
+            str(tmp_path),
+            "--rollout_batch_size",
+            "4",
+            "--group_size",
+            "2",
+            "--gradient_accumulation_steps",
+            "4",
+            "--num_rollout_steps",
+            "2",
+            "--eval_every",
+            "10",
+            "--log_train_rollouts_every",
+            "1",
+        ],
+    )
+    args = loop.parse_args()
+    data = [{"question": q, "ground_truth": "world"} for q in ["Hello", "Question"]]
+    events = []
+
+    class FakeServer:
+        def sync_policy_weights(self, model):
+            events.append("sync")
+
+        def generate_completions(self, prompts, params, batch_size=None):
+            assert params["include_stop_str_in_output"]
+            events.append("eval" if params["n"] == 1 else "rollout")
+            return [
+                loop.VLLMCompletion(s, [1], "stop")
+                for _ in prompts
+                for s in ["world", ""][: params["n"]]
+            ]
+
+    def reward(text, truth):
+        return {"reward": float(text == truth), "format_reward": float(bool(text))}
+
+    spec = loop.PromptSpec("test", reward, ("</answer>",))
+    model = tiny_train_model
+    before = model.transformer.wte.weight.detach().clone()
+    logger = loop.MetricsLogger(args)
+    try:
+        loop.train(
+            args,
+            spec,
+            "{question}",
+            FakeServer(),
+            logger,
+            model,
+            tokenizer,
+            torch.optim.AdamW(model.parameters(), lr=1e-4, weight_decay=0),
+            data,
+            data,
+        )
+    finally:
+        logger.finish(0)
+    assert not torch.equal(before, model.transformer.wte.weight)
+    assert events == ["sync", "eval", "rollout", "sync", "rollout", "sync", "eval"]
+    records = [
+        json.loads(row)
+        for row in (logger.run_dir / "metrics.jsonl").read_text().splitlines()
+    ]
+    assert [row["rollout_step"] for row in records] == [0, 0, 1, 2]
+    assert records[1]["train/token_entropy"] > 0
+    assert records[1]["train/mean_total_reward"] == 0.5
+    assert records[1]["rollout/empty_fraction"] == 0.5
+    assert records[-1]["eval/mean_response_tokens"] == 1
+    assert len((logger.run_dir / "train_samples.jsonl").read_text().splitlines()) == 4
+    for step in (0, 2):
+        assert (logger.run_dir / f"eval_generations/step_{step:04d}.jsonl").is_file()
+
+
+@pytest.mark.parametrize(
+    "flag,value",
+    [
+        ("--baseline", "none"),
+        ("--rollout_batch_size", "0"),
+        ("--num_rollout_steps", "-1"),
+        ("--advantage_normalizer", "mean"),
+    ],
+)
+def test_invalid_config(monkeypatch, flag, value):
+    monkeypatch.setattr(sys, "argv", ["grpo", flag, value])
+    with pytest.raises(SystemExit, match="2"):
+        loop.parse_args()

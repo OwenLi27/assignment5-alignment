@@ -1,4 +1,4 @@
-# baseline_calcs - 两动作策略的方差计算
+# baseline_calcs - 动作策略的方差计算
 
 个人学习笔记：作业 5 第 4.1.5 节 `baseline_calcs` 的推导记录。
 
