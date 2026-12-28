@@ -1,6 +1,5 @@
-# 单个 on-policy GRPO rollout step 的双卡流程
-
-一个 inference step 接着一个 train step。推理采样用的策略就是正在被更新的策略。下图描述训练最外层循环的一次迭代。
+描述单个on-policy rollout step（训练的最外层循环）流程
+on-policy: 一个inference step接着一个train step，推理采样用的策略就是正在被更新的策略
 
 ```mermaid
 sequenceDiagram
@@ -52,7 +51,7 @@ sequenceDiagram
             CPU->>G0: compute_group_normalized_rewards → A
         end
         rect rgba(161, 66, 244, 0.12)
-            Note over CPU,G0: 阶段四：梯度累积，按 micro-batch 释放激活值以节省显存
+            Note over CPU,G0: 阶段四：梯度累积，用mb释放激活值 节省显存
             activate G0
             Note over G1: 空闲
             G0->>G0: zero_grad()
@@ -81,8 +80,8 @@ sequenceDiagram
 
 **要点**
 
-- `rollout_batch_size` = `n_prompts_per_rollout_batch` × `group_size`，即 $32\times8=256$。`microbatch_size` = `train_batch_size` ÷ `gradient_accumulation_steps`，即 $256\div32=8$。这里 on-policy 配置中 `train_batch_size` = `rollout_batch_size`。32 和 8 各出现两次，数值巧合，含义不同。
-- 主程序和策略模型同属训练进程（GPU 0），vLLM 是独立进程（GPU 1）。控制走 HTTP，参数走 NCCL。
+- **参数关系**：`rollout_batch_size` = `n_prompts_per_rollout_batch` × `group_size`（$32 \times 8 = 256$）；`microbatch_size` = `train_batch_size` ÷ `gradient_accumulation_steps`（$256 \div 32 = 8$，on-policy 时 `train_batch_size` = `rollout_batch_size`）。默认配置里 32 和 8 各出现两次，只是数值巧合，含义不同。
+- 主程序和策略模型同属训练进程（GPU 0），vLLM 是独立进程（GPU 1）；控制走 HTTP，参数走 NCCL。
 - 两卡交替工作，一张忙时另一张空闲。
 - 阶段五后 GPU 0 为 $\theta_{t+1}$，GPU 1 仍为 $\theta_t$，下次同步才一致。
-- 灰框是 `grpo_train_step`，其余是外层循环。图中省略评估。
+- 灰框是 `grpo_train_step`，其余是外层循环；评估未画。
