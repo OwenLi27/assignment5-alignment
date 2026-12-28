@@ -1,5 +1,6 @@
 """GRPO 训练工具。B 表示回答条数，T 表示右侧补齐并错位对齐后的序列长度。"""
 
+import math
 from collections.abc import Callable
 from typing import Literal
 
@@ -180,6 +181,26 @@ def compute_group_normalized_rewards(
     }
 
 
+def _validate_reweighting(
+    method: str,
+    old_log_probs: torch.Tensor | None,
+    cliprange: float | None,
+    token_shape: torch.Size,
+) -> None:
+    if method == "none":
+        return
+    if method not in ("noclip", "grpo", "gspo"):
+        raise NotImplementedError(
+            f"Unsupported importance reweighting method: {method}"
+        )
+    if old_log_probs is None or old_log_probs.shape != token_shape:
+        raise ValueError(f"{method} requires old_log_probs of shape {token_shape}.")
+    if method in ("grpo", "gspo") and (
+        cliprange is None or not math.isfinite(cliprange) or cliprange < 0
+    ):
+        raise ValueError(f"{method} requires a finite, nonnegative cliprange.")
+
+# 计算 per token loss
 def compute_policy_gradient_loss(
     raw_rewards_or_advantages: torch.Tensor,
     policy_log_probs: torch.Tensor,
@@ -190,29 +211,77 @@ def compute_policy_gradient_loss(
 ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
     """计算形状为 (B, T) 的逐 token 损失和已脱离计算图的日志均值。
 
-    当前仅支持 on-policy。此处的 response_mask 只限定日志统计范围，
-    训练损失的掩码和归一化统一由 aggregate_loss_across_microbatch 处理。
+    GSPO 用 response_mask 限定序列权重的计算范围，所有方法都用它统计日志。
+    最终损失的掩码和归一化由 aggregate_loss_across_microbatch 处理。
     """
-    if importance_reweighting_method != "none":
-        raise NotImplementedError(
-            f"importance_reweighting_method {importance_reweighting_method} not implemented."
-        )
-    # 每条回答共享一个优势值。负号使梯度下降提高正优势回答中目标 token 的概率。
-    per_token_policy_gradient_loss = (
-        -policy_log_probs * raw_rewards_or_advantages.reshape(-1, 1)
+    _validate_reweighting(
+        importance_reweighting_method, old_log_probs, cliprange, policy_log_probs.shape
     )
-    if response_mask is not None:
-        mean_policy_log_prob = (
-            (policy_log_probs * response_mask).sum() / response_mask.sum()
-        ).detach()
-        mean_abs_policy_loss = (
-            (per_token_policy_gradient_loss.abs() * response_mask).sum()
-            / response_mask.sum()
-        ).detach()
+    # 每条回答共享一个固定优势 A。下面先构造要最大化的目标，返回时取负号作为 loss。
+    advantages = raw_rewards_or_advantages.detach().reshape(-1, 1)
+    clip_stats = {}
+    if importance_reweighting_method == "none":
+        # none：直接用 A · log πθ，正优势提高目标 token 的概率，负优势降低它。
+        # on-policy 和 offpolicy_naive 都走这里，后者忽略采样策略与当前策略的偏移。
+        objective = policy_log_probs * advantages
     else:
-        mean_policy_log_prob = policy_log_probs.mean().detach()
-        mean_abs_policy_loss = per_token_policy_gradient_loss.abs().mean().detach()
+        assert old_log_probs is not None
+        # 旧策略在采样时固定。低精度输入先升到 FP32 再计算概率比。
+        current = policy_log_probs
+        if current.dtype in (torch.float16, torch.bfloat16):
+            current = current.float()
+        # 对同一前缀下的目标 token，r_t = πθ / π_old。只对当前策略求梯度。
+        log_ratio = current - old_log_probs.detach()
+        if importance_reweighting_method == "gspo":
+            if response_mask is None or response_mask.shape != log_ratio.shape:
+                raise ValueError(
+                    "gspo requires a response_mask matching policy_log_probs."
+                )
+            # gspo：整条回答共用一个权重 s = exp(mean(log r_t))，形状从 (B, T)
+            # 变为 (B, 1)。各 token 的概率变化可以相互抵消，裁剪也按整条回答决定。
+            # 仅对回答位置的对数概率比求均值，避免长序列直接连乘溢出。
+            mask = response_mask.bool()
+            lengths = mask.sum(dim=1, keepdim=True).clamp_min(1)
+            log_ratio = (
+                log_ratio.masked_fill(~mask, 0).sum(dim=1, keepdim=True) / lengths
+            )
+        ratio = log_ratio.exp()
+        # noclip：逐 token 最大化 A · r_t，不限制极端权重。因为 ∇r_t = r_t · ∇log πθ，
+        # 这里已得到重要性加权的策略梯度，无需再乘 log πθ。
+        objective = ratio * advantages
+        if importance_reweighting_method in ("grpo", "gspo"):
+            assert cliprange is not None
+            # grpo 对每个 r_t 单独裁剪，gspo 对共享的 s 裁剪。两者都取
+            # min(A · r, A · clip(r))，只截断沿优势方向已经走得过远的更新。
+            clipped_ratio = ratio.clamp(1 - cliprange, 1 + cliprange)
+            # A > 0 且 r > 1 + ε，或 A < 0 且 r < 1 − ε 时，该项梯度为零。
+            clipped = clipped_ratio * advantages
+            # 仅统计裁剪分支严格改变目标的情况。GSPO 每条回答只计一次。
+            with torch.no_grad():
+                active = clipped < objective
+                if response_mask is not None:
+                    valid = response_mask.bool()
+                    if importance_reweighting_method == "gspo":
+                        valid = valid.any(dim=1, keepdim=True)
+                    active = active & valid
+                    total = valid.sum()
+                else:
+                    total = active.new_tensor(active.numel(), dtype=torch.long)
+                clip_stats = {"clip_count": active.sum(), "clip_count_total": total}
+            objective = torch.minimum(objective, clipped)
+
+    # GSPO 每条回答共享一个目标值，展开后按序列取均值仍等于原目标。
+    per_token_policy_gradient_loss = (-objective).expand_as(policy_log_probs)
+    with torch.no_grad():
+        if response_mask is not None:
+            count = response_mask.sum().clamp_min(1)
+            mean_policy_log_prob = (policy_log_probs * response_mask).sum() / count
+            mean_abs_policy_loss = (objective.abs() * response_mask).sum() / count
+        else:
+            mean_policy_log_prob = policy_log_probs.mean()
+            mean_abs_policy_loss = objective.abs().mean()
     return per_token_policy_gradient_loss, {
+        **clip_stats,
         "mean_policy_log_prob": mean_policy_log_prob,
         "mean_abs_policy_loss": mean_abs_policy_loss,
     }
@@ -283,8 +352,6 @@ def grpo_train_step(
     token 指标仅统计实际送入模型的回答，整批无信号时省略这些指标。
     返回的损失仅用于日志，梯度已在函数内完成累积，参数更新后清空。
     """
-    if importance_reweighting_method != "none":
-        raise NotImplementedError("Only on-policy training is supported.")
     if loss_normalization not in ("sequence", "constant"):
         raise ValueError(f"Unsupported loss normalization: {loss_normalization}")
     if loss_normalization == "constant" and (normalization_constant or 0) <= 0:
@@ -317,7 +384,12 @@ def grpo_train_step(
     if not tokenized_data["response_mask"].any(dim=1).all():
         raise ValueError("Each response must contain at least one target token.")
     response_mask = tokenized_data["response_mask"].to(device)
-    if old_log_probs is not None:
+    _validate_reweighting(
+        importance_reweighting_method, old_log_probs, cliprange, labels.shape
+    )
+    if importance_reweighting_method == "none":
+        old_log_probs = None
+    elif old_log_probs is not None:
         old_log_probs = old_log_probs.detach().to(device)
 
     # 同一组回答可能跨越多个 microbatch，先在完整组内计算advantage。
@@ -373,7 +445,9 @@ def grpo_train_step(
             stat_sums["token_entropy"] = torch.zeros((), device=device)
         stat_sums["token_entropy"] += entropy_sum
         for name, value in loss_stats.items():
-            weighted = value.detach().float() * token_count
+            weighted = value.detach().float()
+            if name not in ("clip_count", "clip_count_total"):
+                weighted = weighted * token_count
             if name not in stat_sums:
                 stat_sums[name] = weighted
             else:
@@ -397,7 +471,16 @@ def grpo_train_step(
     optimizer.step()
     optimizer.zero_grad(set_to_none=True)
 
+    clip_stats = {}
+    if "clip_count" in stat_sums:
+        total = stat_sums.pop("clip_count_total")
+        clip_stats = {
+            "clip_count_total": total,
+            "clip_fraction": stat_sums.pop("clip_count") / total,
+        }
     metadata = {
+        **clip_stats,
+        "trained_tokens": trained_tokens,
         **reward_stats,
         **advantage_stats,
         "nonzero_advantage_fraction": len(trained_indices) / batch_size,
