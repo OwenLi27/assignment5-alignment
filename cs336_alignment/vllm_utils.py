@@ -30,7 +30,7 @@ class VLLMServer:
     model_id: str
     host: str = "127.0.0.1"
     port: int = 8000
-    gpu: int = 1
+    gpu: int | str = 1
     seed: int = 0
     load_format: str = "auto"
     logging_level: str = "ERROR"
@@ -38,6 +38,7 @@ class VLLMServer:
     launch_server: bool = True
     startup_timeout: int = 600
     shutdown_timeout: int = 30
+    replace_existing_server: bool = True
 
     def __post_init__(self) -> None:
         self.base_url = f"http://{self.host}:{self.port}"
@@ -46,7 +47,8 @@ class VLLMServer:
 
     def start(self) -> None:
         if self.launch_server:
-            kill_existing_vllm_server(self.port)
+            if self.replace_existing_server:
+                kill_existing_vllm_server(self.port)
             self.process = start_server(
                 model_id=self.model_id,
                 host=self.host,
@@ -117,7 +119,7 @@ def start_server(
     model_id: str,
     host: str,
     port: int,
-    gpu: int,
+    gpu: int | str,
     seed: int,
     load_format: str,
     logging_level: str,
