@@ -1,7 +1,7 @@
-"""GRPO on-policy 实验：GPU 0 训练策略模型，GPU 1 上的 vLLM 负责生成。
+"""GRPO on/off-policy 实验：GPU 0 训练策略模型，GPU 1 上的 vLLM 负责生成。
 
 每个 rollout step 先把当前权重同步给 vLLM，采样 rollout_batch_size 条回答，
-再用 grpo_train_step 更新一次参数。每 eval_every 步在固定的验证子集上评估一次。
+再按完整回答组切成训练批次，每批更新一次参数。每 eval_every 步在固定的验证子集上评估一次。
 
 在仓库根目录运行，用 --seed 切换种子，--variant 选择 handout 5.4 的变体。默认使用标准 GRPO。
     uv run --extra gpu python -m cs336_alignment.grpo_standard_training_loop --seed 336
@@ -9,6 +9,7 @@
 
 import argparse
 import json
+import math
 import os
 import random
 import shutil
@@ -28,7 +29,11 @@ from transformers import (
 )
 
 from cs336_alignment.drgrpo_grader import question_only_reward_fn, r1_zero_reward_fn
-from cs336_alignment.grpo_utils import grpo_train_step
+from cs336_alignment.grpo_utils import (
+    get_response_log_probs,
+    grpo_train_step,
+    tokenize_prompt_and_output,
+)
 from cs336_alignment.prompting_baselines import load_test_data
 from cs336_alignment.vllm_utils import VLLMCompletion, VLLMServer
 
@@ -74,7 +79,7 @@ VARIANTS = {
 
 
 def parse_args() -> argparse.Namespace:
-    p = argparse.ArgumentParser(description="GRPO on-policy experiments")
+    p = argparse.ArgumentParser(description="GRPO on/off-policy experiments")
     # 模型与数据
     p.add_argument(
         "--check_only",
@@ -96,7 +101,22 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--learning_rate", type=float, default=1e-5)
     p.add_argument("--rollout_batch_size", type=int, default=256, help="每步回答总数")
     p.add_argument("--group_size", type=int, default=8)
-    p.add_argument("--gradient_accumulation_steps", type=int, default=32)
+    p.add_argument(
+        "--train_batch_size",
+        type=int,
+        help="每次更新使用的回答数，默认等于 rollout_batch_size",
+    )
+    p.add_argument(
+        "--gradient_accumulation_steps",
+        type=int,
+        help="默认整批训练时为 32，分批更新时为 1",
+    )
+    p.add_argument(
+        "--importance_reweighting_method",
+        choices=["none", "noclip", "grpo", "gspo"],
+        default="none",
+    )
+    p.add_argument("--cliprange", type=float, help="GRPO 默认 0.2，GSPO 默认 3e-4")
     p.add_argument(
         "--gradient_checkpointing",
         action=argparse.BooleanOptionalAction,
@@ -110,7 +130,7 @@ def parse_args() -> argparse.Namespace:
         "--normalization_constant",
         type=int,
         default=None,
-        help="只用于 constant 归一化，默认 rollout_batch_size × sampling_max_tokens",
+        help="只用于 constant 归一化，默认 train_batch_size × sampling_max_tokens",
     )
     # 采样
     p.add_argument("--sampling_temperature", type=float, default=1.0)
@@ -172,13 +192,30 @@ def parse_args() -> argparse.Namespace:
         )
     if not 0 < args.vllm_gpu_memory_utilization <= 1 or not 0 < args.vllm_port < 65536:
         p.error("invalid vLLM memory utilization or port")
-    accumulation_steps = args.gradient_accumulation_steps
-    if args.group_size <= 0 or args.rollout_batch_size % args.group_size:
-        p.error("group_size must be positive and divide rollout_batch_size")
-    if accumulation_steps <= 0 or args.rollout_batch_size % accumulation_steps:
-        p.error(
-            "gradient_accumulation_steps must be positive and divide rollout_batch_size"
+    if args.train_batch_size is None:
+        args.train_batch_size = args.rollout_batch_size
+    if args.train_batch_size <= 0 or args.rollout_batch_size % args.train_batch_size:
+        p.error("train_batch_size must be positive and divide rollout_batch_size")
+    if args.group_size <= 0 or args.train_batch_size % args.group_size:
+        p.error("group_size must be positive and divide train_batch_size")
+    if args.gradient_accumulation_steps is None:
+        args.gradient_accumulation_steps = (
+            32 if args.train_batch_size == args.rollout_batch_size else 1
         )
+    if (
+        args.gradient_accumulation_steps <= 0
+        or args.train_batch_size % args.gradient_accumulation_steps
+    ):
+        p.error(
+            "gradient_accumulation_steps must be positive and divide train_batch_size"
+        )
+    clip_defaults = {"grpo": 0.2, "gspo": 3e-4}
+    if args.cliprange is None:
+        args.cliprange = clip_defaults.get(args.importance_reweighting_method)
+    elif args.importance_reweighting_method not in clip_defaults:
+        p.error("--cliprange requires grpo or gspo reweighting")
+    elif not math.isfinite(args.cliprange) or args.cliprange < 0:
+        p.error("cliprange must be finite and nonnegative")
     if args.baseline == "mean" and args.group_size < 2:
         p.error(f"variant {args.variant} needs group_size >= 2")
     if args.n_train_examples < args.rollout_batch_size // args.group_size:
@@ -187,7 +224,7 @@ def parse_args() -> argparse.Namespace:
         if args.normalization_constant is None:
             # Z = BGL，所有 microbatch 共用整批的分母。
             args.normalization_constant = (
-                args.rollout_batch_size * args.sampling_max_tokens
+                args.train_batch_size * args.sampling_max_tokens
             )
         elif args.normalization_constant <= 0:
             p.error("normalization_constant must be positive")
@@ -312,6 +349,13 @@ class MetricsLogger:
         group = args.wandb_group or (
             f"{args.prompt}_lr{args.learning_rate:g}_{args.variant}"
         )
+        if not args.wandb_group and (
+            args.train_batch_size != args.rollout_batch_size
+            or args.importance_reweighting_method != "none"
+        ):
+            group += f"_{args.importance_reweighting_method}_bs{args.train_batch_size}"
+            if args.cliprange is not None:
+                group += f"_clip{args.cliprange:g}"
         name = f"{group}_seed{args.seed}"
         self.run_dir = (
             Path(args.output_dir) / f"{name}_{datetime.now():%Y%m%d_%H%M%S_%f}"
@@ -333,6 +377,8 @@ class MetricsLogger:
             )
             # 横轴统一用 rollout_step，同一步分几次记录也能对齐。
             self.run.define_metric("rollout_step")
+            self.run.define_metric("optimizer_step")
+            self.run.define_metric("update/*", step_metric="optimizer_step")
             for prefix in ("train", "rollout", "eval", "time"):
                 self.run.define_metric(f"{prefix}/*", step_metric="rollout_step")
         self.metrics_file = (self.run_dir / "metrics.jsonl").open("a")
@@ -401,6 +447,100 @@ def evaluate(
     )
 
 
+@torch.no_grad()
+def cache_old_log_probs(policy, tokenizer, prompts, responses, microbatch_size):
+    """按训练批次独立补齐，只缓存目标 token 的 log p，不保存 logits 或计算图。"""
+    tokens = tokenize_prompt_and_output(prompts, responses, tokenizer)
+    device = next(policy.parameters()).device
+    inputs = tokens["input_ids"].to(device)
+    labels = tokens["labels"].to(device)
+    return torch.cat(
+        [
+            get_response_log_probs(policy, ids, targets)["log_probs"]
+            for ids, targets in zip(
+                inputs.split(microbatch_size), labels.split(microbatch_size)
+            )
+        ]
+    )
+
+
+def train_rollout(
+    args, spec, policy, tokenizer, optimizer, prompts, responses, truths, logger, step
+):
+    """在下一次同步前依次消费每个完整组。所有分母都来自更新前的同一个策略。"""
+    # 一个外层rollout step调用 grpo_train_step 的次数 = rollout_batch_size // train_batch_size
+    # On-policy：256 条回答整批更新1次。Off-policy：每 8 条更新一次，共 32 次，
+    # 对于off-policy 从第 2 批起，当前策略已更新，采样的回答仍由本轮开始时的旧策略生成。
+    size = args.train_batch_size
+    batches = [slice(i, i + size) for i in range(0, len(responses), size)]
+    old = [None] * len(batches)
+    if args.importance_reweighting_method != "none":
+        was_training = policy.training
+        policy.eval()
+        try:
+            old = [
+                cache_old_log_probs(
+                    policy,
+                    tokenizer,
+                    prompts[b],
+                    responses[b],
+                    size // args.gradient_accumulation_steps,
+                )
+                for b in batches
+            ]
+        finally:
+            policy.train(was_training)
+
+    totals = {}
+    counts = {}
+    for index, b in enumerate(batches, 1):
+        loss, metadata = grpo_train_step(
+            model=policy,
+            tokenizer=tokenizer,
+            optimizer=optimizer,
+            gradient_accumulation_steps=args.gradient_accumulation_steps,
+            max_grad_norm=args.max_grad_norm,
+            reward_fn=spec.reward_fn,
+            repeated_prompts=prompts[b],
+            rollout_responses=responses[b],
+            repeated_ground_truths=truths[b],
+            group_size=args.group_size,
+            baseline=args.baseline,
+            advantage_eps=args.advantage_eps,
+            advantage_normalizer=args.advantage_normalizer,
+            loss_normalization=args.loss_normalization,
+            normalization_constant=args.normalization_constant,
+            importance_reweighting_method=args.importance_reweighting_method,
+            old_log_probs=old[index - 1],
+            cliprange=args.cliprange,
+        )
+        optimizer_step = step * len(batches) + index
+        values = {"loss": loss.item(), **{k: float(v) for k, v in metadata.items()}}
+        if len(batches) > 1:
+            logger.log(
+                step,
+                {
+                    "optimizer_step": optimizer_step,
+                    **{f"update/{k}": v for k, v in values.items()},
+                },
+            )
+        # 分批大小相同，但过滤零优势后有效 token 数和参与裁剪的样本数不同。
+        for key, value in values.items():
+            weight = 1
+            if key in ("mean_policy_log_prob", "mean_abs_policy_loss", "token_entropy"):
+                weight = values["trained_tokens"]
+            elif key == "clip_fraction":
+                weight = values["clip_count_total"]
+            totals[key] = totals.get(key, 0.0) + value * weight
+            if key in ("trained_tokens", "clip_count_total"):
+                counts[key] = 1
+            else:
+                counts[key] = counts.get(key, 0) + weight
+    metrics = {f"train/{k}": v / counts[k] for k, v in totals.items() if counts[k]}
+    metrics["optimizer_step"] = (step + 1) * len(batches)
+    return metrics
+
+
 def train(
     args: argparse.Namespace,
     spec: PromptSpec,
@@ -459,29 +599,19 @@ def train(
         ]
 
         start = time.perf_counter()
-        loss, metadata = grpo_train_step(
-            model=policy,
-            tokenizer=tokenizer,
-            optimizer=optimizer,
-            gradient_accumulation_steps=args.gradient_accumulation_steps,
-            max_grad_norm=args.max_grad_norm,
-            reward_fn=spec.reward_fn,
-            repeated_prompts=repeated_prompts,
-            rollout_responses=responses,
-            repeated_ground_truths=repeated_ground_truths,
-            group_size=args.group_size,
-            baseline=args.baseline,
-            advantage_eps=args.advantage_eps,
-            advantage_normalizer=args.advantage_normalizer,
-            loss_normalization=args.loss_normalization,
-            normalization_constant=args.normalization_constant,
+        metrics = train_rollout(
+            args,
+            spec,
+            policy,
+            tokenizer,
+            optimizer,
+            repeated_prompts,
+            responses,
+            repeated_ground_truths,
+            logger,
+            step,
         )
-        # 读取标量会等待 GPU 完成更新，计时包含最后一步异步计算。
-        metrics = {"train/loss": loss.item()}
         timings["time/train"] = time.perf_counter() - start
-        metrics.update(
-            {f"train/{name}": float(value) for name, value in metadata.items()}
-        )
         rollout_stats = completion_stats(completions)
         metrics.update(
             {f"rollout/{name}": value for name, value in rollout_stats.items()}
@@ -526,8 +656,9 @@ def main() -> None:
     print(
         f"{len(train_examples)} train, {len(val_examples)} validation, "
         f"{n_prompts} prompts × {args.group_size} responses, "
+        f"{args.rollout_batch_size // args.train_batch_size} updates × "
         f"{args.gradient_accumulation_steps} microbatches × "
-        f"{args.rollout_batch_size // args.gradient_accumulation_steps} responses"
+        f"{args.train_batch_size // args.gradient_accumulation_steps} responses"
     )
     if args.check_only:
         return

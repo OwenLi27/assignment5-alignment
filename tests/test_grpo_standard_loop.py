@@ -169,3 +169,83 @@ def test_trim_after_filtering(tiny_train_model, tokenizer, no_signal):
     assert ("token_entropy" in stats) == (not no_signal)
     assert torch.isfinite(loss)
     assert all(torch.isfinite(torch.as_tensor(v)) for v in stats.values())
+
+
+@pytest.mark.parametrize(
+    "method,clip", [("none", None), ("noclip", None), ("grpo", 0.2), ("gspo", 3e-4)]
+)
+def test_off_policy_rollout(monkeypatch, tokenizer, tiny_train_model, method, clip):
+    """32 disjoint groups must use one frozen snapshot, including the last update."""
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["grpo", "--train_batch_size", "8", "--importance_reweighting_method", method],
+    )
+    args = loop.parse_args()
+    assert args.gradient_accumulation_steps == 1
+    assert args.cliprange == clip
+    model = tiny_train_model
+    model.train()
+    optimizer = torch.optim.SGD(model.parameters(), lr=0.01)
+    prompts = [
+        "Hello" if i % 2 else "This is a test" for i in range(32) for _ in range(8)
+    ]
+    responses = ["world", "a test"] * 128
+    truths = ["world"] * 256
+
+    def reward(text, truth):
+        return {"reward": float(text == truth), "format_reward": 1.0}
+
+    records = []
+
+    class Logger:
+        def log(self, step, row):
+            assert step == 0
+            records.append(row)
+
+    events = []
+
+    def record_forward(module, inputs):
+        events.append(torch.is_grad_enabled())
+
+    handle = model.register_forward_pre_hook(record_forward)
+    try:
+        metrics = loop.train_rollout(
+            args,
+            loop.PromptSpec("test", reward, None),
+            model,
+            tokenizer,
+            optimizer,
+            prompts,
+            responses,
+            truths,
+            Logger(),
+            0,
+        )
+    finally:
+        handle.remove()
+    assert events == ([False] * 32 if method != "none" else []) + [True] * 32
+    assert model.training
+    assert metrics["optimizer_step"] == 32
+    assert [r["optimizer_step"] for r in records] == list(range(1, 33))
+    assert metrics["train/mean_total_reward"] == 0.5
+    if clip is not None:
+        assert records[0]["update/clip_fraction"] == 0
+        assert 0 < metrics["train/clip_fraction"] <= 1
+        expected = 256 if method == "gspo" else metrics["train/trained_tokens"]
+        assert metrics["train/clip_count_total"] == expected
+
+
+@pytest.mark.parametrize(
+    "flags",
+    [
+        ["--train_batch_size", "4"],
+        ["--train_batch_size", "24"],
+        ["--train_batch_size", "8", "--gradient_accumulation_steps", "32"],
+        ["--importance_reweighting_method", "gspo", "--cliprange", "nan"],
+    ],
+)
+def test_invalid_off_policy_config(monkeypatch, flags):
+    monkeypatch.setattr(sys, "argv", ["grpo", *flags])
+    with pytest.raises(SystemExit):
+        loop.parse_args()

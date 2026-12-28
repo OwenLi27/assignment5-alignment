@@ -67,4 +67,4 @@ $$
 
 累积结束后，记录整批梯度范数，按需裁剪梯度，更新一次参数并清空梯度。**显存紧张时，可以把 $m$ 从 2 降到 1，把 $K$ 从 4 提到 8，保持 $B=8$ 和 $G=4$ 不变。**
 
-相关资料：[双 GPU 训练时序图](RL_train_step_2_GPU.md) · [GRPO 原理与推导](rlvr_to_grpo.md) · [训练代码](../cs336_alignment/grpo_utils.py)
+相关资料：[On-policy 双 GPU 时序图](on_policy_grpo_train_on_2_GPU.md) · [Off-policy 双 GPU 时序图](off_policy_grpo_train_on_2_GPU.md) · [GRPO 原理与推导](rlvr_to_grpo.md) · [训练代码](../cs336_alignment/grpo_utils.py)
