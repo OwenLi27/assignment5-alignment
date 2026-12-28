@@ -1,0 +1,3 @@
+#!/bin/sh
+export CUDA_VISIBLE_DEVICES=0
+exec /root/autodl-tmp/cs336-baseline/.venv/bin/vllm "$@"

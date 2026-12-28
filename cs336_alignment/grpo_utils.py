@@ -1,0 +1,318 @@
+"""GRPO 训练工具。B 表示回答条数，T 表示右侧补齐并错位对齐后的序列长度。"""
+
+from collections.abc import Callable
+from typing import Literal
+
+import torch
+from transformers import PreTrainedModel, PreTrainedTokenizerBase
+
+
+def tokenize_prompt_and_output(
+    prompt_strs: list[str],
+    output_strs: list[str],
+    tokenizer: PreTrainedTokenizerBase,
+) -> dict[str, torch.Tensor]:
+    """将每对 prompt 和回答拼接成一条序列，返回形状均为 (B, T) 的三个张量。
+
+    每个 prompt 至少包含一个 token。response_mask 与 labels 对齐，
+    只有当前位置的预测目标属于回答时，掩码才为 True。
+    """
+    prompt_encodings = tokenizer(
+        prompt_strs, padding=False, truncation=False, add_special_tokens=False
+    )
+    output_encodings = tokenizer(
+        output_strs, padding=False, truncation=False, add_special_tokens=False
+    )
+    tensors = []
+    response_masks = []
+    if len(prompt_encodings["input_ids"]) != len(output_encodings["input_ids"]):
+        raise ValueError("prompt_strs and output_strs must have the same length.")
+    if len(prompt_encodings["input_ids"]) == 0 or len(output_encodings["input_ids"]) == 0:
+        raise ValueError("prompt_strs and output_strs must not be empty.")
+    for prompt_encoding, output_encoding in zip(
+        prompt_encodings["input_ids"], output_encodings["input_ids"]
+    ):
+        tensors.append(torch.tensor(prompt_encoding + output_encoding, dtype=torch.long))
+        prompt_len = len(prompt_encoding)
+        output_len = len(output_encoding)
+        # 例如 [P1, P2, R1, R2] 的标签为 [P2, R1, R2]，掩码为 [0, 1, 1]。
+        # 最后一个 prompt token 负责预测 R1，所以只跳过 prompt_len - 1 个位置。
+        response_mask = torch.cat(
+            [
+                torch.zeros(prompt_len - 1, dtype=torch.bool),
+                torch.ones(output_len, dtype=torch.bool),
+            ]
+        )
+        response_masks.append(response_mask)
+    # 拼接后再右侧补齐，避免在 prompt 和回答之间插入 padding。
+    sequences = torch.nn.utils.rnn.pad_sequence(
+        tensors, batch_first=True, padding_value=tokenizer.pad_token_id, padding_side="right"
+    )
+    input_ids = sequences[:, :-1]
+    labels = sequences[:, 1:]
+    return {
+        "input_ids": input_ids,
+        "labels": labels,
+        "response_mask": torch.nn.utils.rnn.pad_sequence(
+            response_masks, batch_first=True, padding_value=0, padding_side="right"
+        ),
+    }
+
+
+def get_response_log_probs(
+    model: PreTrainedModel,
+    input_ids: torch.Tensor,
+    labels: torch.Tensor,
+    return_token_entropy: bool = False,
+) -> dict[str, torch.Tensor]:
+    """返回每个目标 token 的对数概率，可选返回各位置的预测分布熵，形状均为 (B, T)。
+
+    labels 已经和输入错开一位。这里保留所有位置及其梯度，由下游掩码选出回答。
+    """
+    logits = model(input_ids=input_ids).logits
+    log_probs = torch.nn.functional.log_softmax(logits, dim=-1)
+    # 沿词表维选出实际目标的 log p，形状从 (B, T, V) 变为 (B, T)。
+    labels_log_probs = log_probs.gather(-1, labels.unsqueeze(-1)).squeeze(-1)
+    if return_token_entropy:
+        # 熵衡量模型在该位置的不确定性，需要对整个词表求和。
+        token_entropy = -(log_probs * torch.exp(log_probs)).sum(dim=-1)
+        return {"log_probs": labels_log_probs, "token_entropy": token_entropy}
+    else:
+        return {"log_probs": labels_log_probs}
+
+
+def compute_rollout_rewards(
+    reward_fn: Callable[[str, str], dict[str, float]],
+    rollout_responses: list[str],
+    repeated_ground_truths: list[str],
+) -> tuple[torch.Tensor, dict[str, float]]:
+    """按输入顺序为每条回答评分，返回形状为 (B,) 的奖励及整批奖励均值。
+
+    回答与参考答案须一一对应，保留顺序以便后续按 prompt 分组。
+    """
+    raw_rewards = []
+    for rollout_response, ground_truth in zip(rollout_responses, repeated_ground_truths):
+        raw_rewards.append(reward_fn(rollout_response, ground_truth))
+    mean_total_reward = sum([reward["reward"] for reward in raw_rewards]) / len(raw_rewards)
+    mean_format_reward = sum([reward["format_reward"] for reward in raw_rewards]) / len(raw_rewards)
+    return torch.tensor([reward["reward"] for reward in raw_rewards], dtype=torch.float32), {
+        "mean_total_reward": mean_total_reward,
+        "mean_format_reward": mean_format_reward,
+    }
+
+
+def compute_group_normalized_rewards(
+    raw_rewards: torch.Tensor,
+    group_size: int,
+    baseline: Literal["mean", "none"] = "mean",
+    advantage_eps: float = 1e-6,
+    advantage_normalizer: Literal["std", "none", "mean"] = "std",
+) -> tuple[torch.Tensor, dict[str, float]]:
+    """在同一 prompt 的回答间比较奖励，返回原始样本顺序下的优势值和组级统计。
+
+    同一 prompt 的 group_size 条回答必须连续排列。当前使用组内均值作为基线，
+    用样本标准差加 advantage_eps 归一化，因此每组至少需要两条回答。
+    """
+    raw_rewards = raw_rewards.view(-1, group_size)
+    raw_rewards_std = raw_rewards.std(dim=1, keepdim=True)
+    if baseline == "mean":
+        baseline_rewards = raw_rewards.mean(dim=1, keepdim=True)
+    else:
+        raise NotImplementedError(f"baseline {baseline} not implemented.")
+    if advantage_normalizer == "std":
+        advantage_normalizer_value = raw_rewards_std + advantage_eps
+    else:
+        raise NotImplementedError(f"advantage_normalizer {advantage_normalizer} not implemented.")
+    mean_group_std = raw_rewards_std.mean().item()
+    zero_std_fraction = (raw_rewards_std == 0).float().mean().item()
+    all_correct_fraction = torch.all(raw_rewards == 1, dim=1).float().mean().item()
+    all_wrong_fraction = torch.all(raw_rewards == 0, dim=1).float().mean().item()
+    advantages = ((raw_rewards - baseline_rewards) / advantage_normalizer_value).flatten()
+    advantage_abs_mean = advantages.abs().mean().item()
+    return advantages, {
+        "mean_group_std": mean_group_std,
+        "zero_std_fraction": zero_std_fraction,
+        "all_correct_fraction": all_correct_fraction,
+        "all_wrong_fraction": all_wrong_fraction,
+        "advantage_abs_mean": advantage_abs_mean,
+    }
+
+
+def compute_policy_gradient_loss(
+    raw_rewards_or_advantages: torch.Tensor,
+    policy_log_probs: torch.Tensor,
+    importance_reweighting_method: Literal["none", "noclip", "grpo", "gspo"] = "none",
+    old_log_probs: torch.Tensor | None = None,
+    cliprange: float | None = None,
+    response_mask: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+    """计算形状为 (B, T) 的逐 token 损失和已脱离计算图的日志均值。
+
+    当前仅支持 on-policy。此处的 response_mask 只限定日志统计范围，
+    训练损失的掩码和归一化统一由 aggregate_loss_across_microbatch 处理。
+    """
+    if importance_reweighting_method != "none":
+        raise NotImplementedError(
+            f"importance_reweighting_method {importance_reweighting_method} not implemented."
+        )
+    # 每条回答共享一个优势值。负号使梯度下降提高正优势回答中目标 token 的概率。
+    per_token_policy_gradient_loss = -policy_log_probs * raw_rewards_or_advantages.reshape(-1, 1)
+    if response_mask is not None:
+        mean_policy_log_prob = (
+            (policy_log_probs * response_mask).sum() / response_mask.sum()
+        ).detach()
+        mean_abs_policy_loss = (
+            (per_token_policy_gradient_loss.abs() * response_mask).sum() / response_mask.sum()
+        ).detach()
+    else:
+        mean_policy_log_prob = policy_log_probs.mean().detach()
+        mean_abs_policy_loss = per_token_policy_gradient_loss.abs().mean().detach()
+    return per_token_policy_gradient_loss, {
+        "mean_policy_log_prob": mean_policy_log_prob,
+        "mean_abs_policy_loss": mean_abs_policy_loss,
+    }
+
+
+def aggregate_loss_across_microbatch(
+    per_token_policy_gradient_loss: torch.Tensor,
+    mask: torch.Tensor | None = None,
+    loss_normalization: Literal["sequence", "constant"] = "sequence",
+    normalization_constant: int | None = None,
+) -> torch.Tensor:
+    """将一个 microbatch 的逐 token 损失聚合为可反向传播的标量。
+
+    sequence 先在每条回答内取平均，再对回答取平均，每条回答须有有效 token。
+    constant 将有效位置的损失之和除以整批共用的非零常数。
+    mask 为 None 时，所有位置均参与计算。
+    """
+    if mask is not None:
+        masked_per_token_loss = per_token_policy_gradient_loss * mask
+    else:
+        masked_per_token_loss = per_token_policy_gradient_loss
+    if loss_normalization == "sequence":
+        response_lengths = (
+            mask.sum(dim=1) if mask is not None else per_token_policy_gradient_loss.size(-1)
+        )
+        mean_policy_loss = (masked_per_token_loss.sum(dim=1) / response_lengths).mean()
+    elif loss_normalization == "constant":
+        if normalization_constant is None:
+            raise ValueError(
+                "normalization_constant must be provided when loss_normalization is 'constant'."
+            )
+        mean_policy_loss = masked_per_token_loss.sum() / normalization_constant
+    else:
+        raise ValueError(f"loss_normalization {loss_normalization} not implemented.")
+    return mean_policy_loss
+
+
+def grpo_train_step(
+    model: PreTrainedModel,
+    tokenizer: PreTrainedTokenizerBase,
+    optimizer: torch.optim.Optimizer,
+    gradient_accumulation_steps: int,
+    max_grad_norm: float | None,
+    reward_fn: Callable[[str, str], dict[str, float]],
+    repeated_prompts: list[str],
+    rollout_responses: list[str],
+    repeated_ground_truths: list[str],
+    group_size: int,
+    # 组内奖励归一化
+    baseline: Literal["mean", "none"] = "mean",
+    advantage_eps: float = 1e-6,
+    advantage_normalizer: Literal["std", "none", "mean"] = "std",
+    # 重要性加权与概率比裁剪
+    importance_reweighting_method: Literal["none", "noclip", "grpo", "gspo"] = "none",
+    old_log_probs: torch.Tensor | None = None,
+    cliprange: float | None = None,
+    # 损失归一化
+    loss_normalization: Literal["sequence", "constant"] = "sequence",
+    normalization_constant: int | None = None,
+) -> tuple[torch.Tensor, dict[str, torch.Tensor | float]]:
+    """使用一批已生成的回答执行一次参数更新，返回整批损失和日志指标。
+    group_size 决定同一问题的哪些回答一起计算优势。gradient_accumulation_steps
+    决定一次更新分成多少个等大的 microbatch。两者都须整除回答总数。
+    返回的损失仅用于日志，梯度已在函数内完成累积，参数更新后清空。
+    """
+    batch_size = len(repeated_prompts)
+    if not batch_size or batch_size != len(rollout_responses) or batch_size != len(repeated_ground_truths):
+        raise ValueError("Prompts, responses and ground truths must have the same nonzero length.")
+    if gradient_accumulation_steps <= 0 or batch_size % gradient_accumulation_steps:
+        raise ValueError("gradient_accumulation_steps must be positive and divide the batch size.")
+    if group_size <= 0 or batch_size % group_size:
+        raise ValueError("group_size must be positive and divide the batch size.")
+    microbatch_size = batch_size // gradient_accumulation_steps
+
+    device = next(model.parameters()).device
+    tokenized_data = tokenize_prompt_and_output(repeated_prompts, rollout_responses, tokenizer)
+    input_ids = tokenized_data["input_ids"].to(device)
+    labels = tokenized_data["labels"].to(device)
+    response_mask = tokenized_data["response_mask"].to(device)
+    if old_log_probs is not None:
+        old_log_probs = old_log_probs.detach().to(device)
+
+    # 同一组回答可能跨越多个 microbatch，先在完整组内计算advantage。
+    raw_rewards, reward_stats = compute_rollout_rewards(
+        reward_fn, rollout_responses, repeated_ground_truths
+    )
+    advantages, advantage_stats = compute_group_normalized_rewards(
+        raw_rewards, group_size, baseline, advantage_eps, advantage_normalizer
+    )
+    advantages = advantages.to(device)
+
+    loss = torch.zeros((), device=device)
+    stat_sums: dict[str, torch.Tensor] = {}
+    optimizer.zero_grad(set_to_none=True)
+    # 切分micro batch节省显存
+    for start in range(0, batch_size, microbatch_size):
+        # 仅沿样本维切分，保留每条回答的完整上下文和对应的优势值。
+        mb = slice(start, start + microbatch_size)
+        mask = response_mask[mb]
+        policy_log_probs = get_response_log_probs(model, input_ids[mb], labels[mb])["log_probs"]
+        per_token_loss, loss_stats = compute_policy_gradient_loss(
+            advantages[mb],
+            policy_log_probs,
+            importance_reweighting_method,
+            old_log_probs[mb] if old_log_probs is not None else None,
+            cliprange,
+            mask,
+        )
+        microbatch_loss = aggregate_loss_across_microbatch(
+            per_token_loss, mask, loss_normalization, normalization_constant
+        )
+        # backward 会累加梯度。sequence 的各批均值还需取平局. 注意这里需要缩放系数gradient_accumulation_steps. 
+        # 要求的是整个batch的平均loss, 这里得到的是microbatch的平均loss, 所以需要除以比例系数
+        # batch_size/microbatch_size = gradient_accumulation_steps. 
+        # 如果使用constant, 则microbatch_loss已经是整个batch的平均loss, 不需要再除以gradient_accumulation_steps.
+        if loss_normalization == "sequence":
+            microbatch_loss = microbatch_loss / gradient_accumulation_steps
+        # 日志只累加数值。每批立即反向传播，让本批保存的激活可被释放。
+        loss += microbatch_loss.detach()
+        microbatch_loss.backward()
+
+        # 各批有效 token 数可能不同。先从均值还原总和，循环结束后再算整批均值。
+        token_count = mask.sum()
+        for name, value in loss_stats.items():
+            weighted = value.detach().float() * token_count
+            if name not in stat_sums:
+                stat_sums[name] = weighted
+            else:
+                stat_sums[name] += weighted
+
+    # 对整批累积梯度只裁剪一次。clip_grad_norm_ 返回裁剪前的范数。
+    if max_grad_norm is not None:
+        grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), max_grad_norm)
+    else:
+        grad_norm = torch.nn.utils.get_total_norm(
+            [p.grad for p in model.parameters() if p.grad is not None]
+        )
+    optimizer.step()
+    optimizer.zero_grad(set_to_none=True)
+
+    total_tokens = response_mask.sum()
+    metadata = {
+        **reward_stats,
+        **advantage_stats,
+        **{name: total / total_tokens for name, total in stat_sums.items()},
+        "grad_norm": grad_norm.detach(),
+    }
+    return loss, metadata
